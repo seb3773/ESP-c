@@ -8,7 +8,8 @@ The original Unix UnESP 0.1beta (1999) does not work on 64-bit platforms (becaus
 
 ```bash
 make clean
-make test
+make test          # Portable default (SSE2 on x86-64, scalar fallback)
+make AVX2=1 test   # Optional: enable AVX2 vector optimizations (-mavx2)
 python3 tools/verify_bit_exact.py
 ```
 
@@ -95,6 +96,7 @@ Both DOS `ESP.EXE v1.92` and our reimplementation produce **byte-for-byte identi
 ### 2. Reverse-Engineered Match Finder & Bit-Exact Architecture
 Through deep reverse-engineering of `tools/esp_cs.bin`, the entire compression pipeline matches historical DOS `ESP.EXE v1.92` with 100.000% fidelity:
 - 4,096-entry hash table with custom hash formula and 32,768-entry sliding dictionary.
+- Vectorized match comparison (`m0_matchlen`) using SSE2 (or AVX2 with `AVX2=1`) with portable 64-bit scalar fallback, preserving strict bit-exact parity.
 - Longest Common Suffix jump acceleration (`0x7CF`).
 - Multi-block intermediate buffer splitting at offset `0x4DF4` with stack batching.
 - Canonical Huffman tree generation via 2-pass linked-list radix sort and Kraft sum depth adjustment.

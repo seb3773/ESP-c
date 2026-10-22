@@ -2,6 +2,13 @@
 
 #include <stdlib.h>
 #include <string.h>
+#if !defined(M0_NO_SIMD)
+#if defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+#endif
 
 int esp_lzss_decode_key(const uint8_t *in, size_t in_len, EspBuf *out, uint32_t key)
 {
@@ -263,6 +270,13 @@ static inline int m0_is_valid_cand(uint16_t bp, uint16_t cand)
 	return ((int16_t)(bp - cand) >= 0) && (bp != cand);
 }
 
+static inline uint64_t m0_load_u64(const uint8_t *p)
+{
+	uint64_t v;
+	memcpy(&v, p, 8);
+	return v;
+}
+
 static inline uint16_t m0_get_u16(const uint8_t *buf, size_t n, size_t pos)
 {
 	if (pos + 1 < n)
@@ -272,12 +286,74 @@ static inline uint16_t m0_get_u16(const uint8_t *buf, size_t n, size_t pos)
 	return 0;
 }
 
-static int m0_compare_strings(const uint8_t *buf, size_t n, size_t pos1, size_t pos2, int max_l)
+static inline uint16_t m0_get_u16_uc(const uint8_t *buf, size_t pos)
+{
+	uint16_t v;
+	memcpy(&v, buf + pos, 2);
+	return v;
+}
+
+static inline __attribute__((always_inline)) int m0_matchlen(const uint8_t *a, const uint8_t *b, int max_l)
 {
 	int l = 0;
-	while (l < max_l && pos1 + (size_t)l < n && pos2 + (size_t)l < n && buf[pos1 + l] == buf[pos2 + l])
+	if (max_l >= 8) {
+		uint64_t x;
+		memcpy(&x, a, 8);
+		{
+			uint64_t y;
+			memcpy(&y, b, 8);
+			x ^= y;
+		}
+		if (x)
+			return (int)(__builtin_ctzll(x) >> 3);
+		l = 8;
+	} else if (max_l >= 4) {
+		uint32_t x, y;
+		memcpy(&x, a, 4);
+		memcpy(&y, b, 4);
+		x ^= y;
+		if (x)
+			return (int)(__builtin_ctz(x) >> 3);
+		l = 4;
+	}
+#if !defined(M0_NO_SIMD)
+#if defined(__AVX2__)
+	while (l + 32 <= max_l) {
+		__m256i va = _mm256_loadu_si256((const __m256i *)(a + l));
+		__m256i vb = _mm256_loadu_si256((const __m256i *)(b + l));
+		unsigned mask = (unsigned)_mm256_movemask_epi8(_mm256_cmpeq_epi8(va, vb));
+		if (mask != 0xFFFFFFFFu)
+			return l + __builtin_ctz(~mask);
+		l += 32;
+	}
+#elif defined(__SSE2__)
+	while (l + 16 <= max_l) {
+		__m128i va = _mm_loadu_si128((const __m128i *)(a + l));
+		__m128i vb = _mm_loadu_si128((const __m128i *)(b + l));
+		unsigned mask = (unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(va, vb));
+		if (mask != 0xFFFFu)
+			return l + __builtin_ctz(~mask);
+		l += 16;
+	}
+#endif
+#endif /* !M0_NO_SIMD */
+	while (l + 8 <= max_l) {
+		uint64_t x = m0_load_u64(a + l) ^ m0_load_u64(b + l);
+		if (x)
+			return l + (int)(__builtin_ctzll(x) >> 3);
+		l += 8;
+	}
+	while (l < max_l && a[l] == b[l])
 		l++;
 	return l;
+}
+
+static inline int m0_maxl(size_t n, size_t cur_pos)
+{
+	size_t rem = (cur_pos < n) ? (n - cur_pos) : 0;
+	if (rem > M0_MAX_MATCH)
+		rem = M0_MAX_MATCH;
+	return (int)rem;
 }
 
 typedef struct {
@@ -299,16 +375,29 @@ static inline void m0_check_clamp(M0Engine *e, uint16_t bp)
 		uint16_t ax = (uint16_t)(bp - 0x8000);
 		int i;
 		e->clamp_val = ax;
+#if !defined(M0_NO_SIMD) && defined(__AVX2__)
+		{
+			__m256i vax = _mm256_set1_epi16((int16_t)ax);
+			for (i = 0; i < M0_HASH_SIZE; i += 16) {
+				__m256i h = _mm256_loadu_si256((const __m256i *)(e->head + i));
+				__m256i mask = _mm256_srai_epi16(_mm256_sub_epi16(h, vax), 15);
+				__m256i r = _mm256_blendv_epi8(h, vax, mask);
+				_mm256_storeu_si256((__m256i *)(e->head + i), r);
+			}
+		}
+#else
 		for (i = 0; i < M0_HASH_SIZE; i++) {
 			if ((int16_t)(e->head[i] - ax) < 0)
 				e->head[i] = ax;
 		}
+#endif
 	}
 }
 
 static void m0_suffix_chain(M0Engine *e, uint16_t bp, size_t cur_pos, int target_len, uint16_t bx, int ax, int dx)
 {
 	int si = ax - target_len;
+	int maxl = m0_maxl(e->n, cur_pos);
 	uint16_t cur_w = m0_get_u16(e->buf, e->n, cur_pos);
 
 loop_start:
@@ -323,9 +412,9 @@ loop_start:
 			uint16_t dist = (uint16_t)((uint16_t)cur_pos - (uint16_t)cand_prefix);
 			if (cur_pos >= dist) {
 				size_t cand_pos = cur_pos - dist;
-				uint16_t cand_w = m0_get_u16(e->buf, e->n, cand_pos);
+				uint16_t cand_w = m0_get_u16_uc(e->buf, cand_pos);
 				if (cand_w == cur_w) {
-					int ml = m0_compare_strings(e->buf, e->n, cur_pos, cand_pos, M0_MAX_MATCH);
+					int ml = m0_matchlen(e->buf + cur_pos, e->buf + cand_pos, maxl);
 					if (ml > e->best_len) {
 						uint16_t t1, cx, t2, cx2, nxt;
 						e->best_len = ml;
@@ -373,9 +462,9 @@ loop_start:
 			uint16_t dist = (uint16_t)((uint16_t)cur_pos - (uint16_t)cand_prefix);
 			if (cur_pos >= dist) {
 				size_t cand_pos = cur_pos - dist;
-				uint16_t cand_w = m0_get_u16(e->buf, e->n, cand_pos);
+				uint16_t cand_w = m0_get_u16_uc(e->buf, cand_pos);
 				if (cand_w == cur_w) {
-					int ml = m0_compare_strings(e->buf, e->n, cur_pos, cand_pos, M0_MAX_MATCH);
+					int ml = m0_matchlen(e->buf + cur_pos, e->buf + cand_pos, maxl);
 					if (ml > e->best_len) {
 						uint16_t t1, cx, t2, cx2, nxt;
 						e->best_len = ml;
@@ -423,9 +512,9 @@ loop_start:
 			uint16_t dist = (uint16_t)((uint16_t)cur_pos - (uint16_t)cand_prefix);
 			if (cur_pos >= dist) {
 				size_t cand_pos = cur_pos - dist;
-				uint16_t cand_w = m0_get_u16(e->buf, e->n, cand_pos);
+				uint16_t cand_w = m0_get_u16_uc(e->buf, cand_pos);
 				if (cand_w == cur_w) {
-					int ml = m0_compare_strings(e->buf, e->n, cur_pos, cand_pos, M0_MAX_MATCH);
+					int ml = m0_matchlen(e->buf + cur_pos, e->buf + cand_pos, maxl);
 					if (ml > e->best_len) {
 						uint16_t t1, cx, t2, cx2, nxt;
 						e->best_len = ml;
@@ -471,6 +560,7 @@ static void m0_find_match_64c(M0Engine *e, uint16_t bp, size_t cur_pos)
 {
 	uint16_t cand = e->prev[cur_pos & 0x7FFF];
 	int dx = e->max_chain;
+	int maxl = m0_maxl(e->n, cur_pos);
 	uint16_t cur_w = m0_get_u16(e->buf, e->n, cur_pos);
 
 	e->best_len = 1;
@@ -490,7 +580,7 @@ loop_start_64c:
 			size_t cand_pos = cur_pos - dist;
 			test_match = 0;
 			if (e->best_len <= 1) {
-				uint16_t cand_w = m0_get_u16(e->buf, e->n, cand_pos);
+				uint16_t cand_w = m0_get_u16_uc(e->buf, cand_pos);
 				if (cand_w == cur_w)
 					test_match = 1;
 			} else {
@@ -500,7 +590,7 @@ loop_start_64c:
 					test_match = 1;
 			}
 			if (test_match) {
-				int ml = m0_compare_strings(e->buf, e->n, cur_pos, cand_pos, M0_MAX_MATCH);
+				int ml = m0_matchlen(e->buf + cur_pos, e->buf + cand_pos, maxl);
 				if (ml > e->best_len) {
 					uint16_t t1, cx, t2, cx2, nxt;
 					e->best_len = ml;
@@ -545,7 +635,7 @@ loop_start_64c:
 			size_t cand_pos = cur_pos - dist;
 			test_match = 0;
 			if (e->best_len <= 1) {
-				uint16_t cand_w = m0_get_u16(e->buf, e->n, cand_pos);
+				uint16_t cand_w = m0_get_u16_uc(e->buf, cand_pos);
 				if (cand_w == cur_w)
 					test_match = 1;
 			} else {
@@ -555,7 +645,7 @@ loop_start_64c:
 					test_match = 1;
 			}
 			if (test_match) {
-				int ml = m0_compare_strings(e->buf, e->n, cur_pos, cand_pos, M0_MAX_MATCH);
+				int ml = m0_matchlen(e->buf + cur_pos, e->buf + cand_pos, maxl);
 				if (ml > e->best_len) {
 					uint16_t t1, cx, t2, cx2, nxt;
 					e->best_len = ml;
@@ -600,7 +690,7 @@ loop_start_64c:
 			size_t cand_pos = cur_pos - dist;
 			test_match = 0;
 			if (e->best_len <= 1) {
-				uint16_t cand_w = m0_get_u16(e->buf, e->n, cand_pos);
+				uint16_t cand_w = m0_get_u16_uc(e->buf, cand_pos);
 				if (cand_w == cur_w)
 					test_match = 1;
 			} else {
@@ -610,7 +700,7 @@ loop_start_64c:
 					test_match = 1;
 			}
 			if (test_match) {
-				int ml = m0_compare_strings(e->buf, e->n, cur_pos, cand_pos, M0_MAX_MATCH);
+				int ml = m0_matchlen(e->buf + cur_pos, e->buf + cand_pos, maxl);
 				if (ml > e->best_len) {
 					uint16_t t1, cx, t2, cx2, nxt;
 					e->best_len = ml;
@@ -653,6 +743,7 @@ static void m0_find_match_5f4(M0Engine *e, uint16_t bp, size_t cur_pos, int prev
 {
 	uint16_t si, cand0, cand1, bx, dx, best_cand;
 	int ax, cx;
+	int maxl = m0_maxl(e->n, cur_pos);
 
 	if (prev_len < 3) {
 		m0_find_match_64c(e, bp, cur_pos);
@@ -715,9 +806,9 @@ static void m0_find_match_5f4(M0Engine *e, uint16_t bp, size_t cur_pos, int prev
 			dist = (uint16_t)((uint16_t)cur_pos - cand);
 			if (cur_pos >= dist) {
 				size_t cand_pos = cur_pos - dist;
-				uint16_t cand_w = m0_get_u16(e->buf, e->n, cand_pos);
+				uint16_t cand_w = m0_get_u16_uc(e->buf, cand_pos);
 				if (cand_w == cur_w) {
-					int ml = m0_compare_strings(e->buf, e->n, cur_pos, cand_pos, M0_MAX_MATCH);
+					int ml = m0_matchlen(e->buf + cur_pos, e->buf + cand_pos, maxl);
 					if (ml > cur_chain_len && ml >= 3) {
 						uint16_t t1, cx_h, t2, cx2, nxt;
 						cur_chain_len = ml;
@@ -881,10 +972,15 @@ static int esp_m0_encode(const uint8_t *in, size_t in_len, EspBuf *out, uint32_t
 	curr_pos_cand = eng.best_pos;
 	bp++;
 
-	if (esp_buf_init(&raw, 4096) != ESP_OK) {
-		free(full_buf);
-		esp_buf_free(out);
-		return ESP_ERR_MEM;
+	{
+		size_t raw_cap = in_len + (in_len / 2) + 4096;
+		if (raw_cap < 4096)
+			raw_cap = 4096;
+		if (esp_buf_init(&raw, raw_cap) != ESP_OK) {
+			free(full_buf);
+			esp_buf_free(out);
+			return ESP_ERR_MEM;
+		}
 	}
 	esp_bw_init(&bw, &raw);
 	esp_putbits(&bw, 0, 1);
@@ -1040,9 +1136,14 @@ int esp_lzss_encode_key(const uint8_t *in, size_t in_len, EspBuf *out, int metho
 
 	if (esp_buf_init(out, 64) != ESP_OK)
 		return ESP_ERR_MEM;
-	if (esp_buf_init(&raw, 64) != ESP_OK) {
-		esp_buf_free(out);
-		return ESP_ERR_MEM;
+	{
+		size_t raw_cap = in_len + (in_len / 2) + 4096;
+		if (raw_cap < 4096)
+			raw_cap = 4096;
+		if (esp_buf_init(&raw, raw_cap) != ESP_OK) {
+			esp_buf_free(out);
+			return ESP_ERR_MEM;
+		}
 	}
 
 	min_match = (method == ESP_METH_FAST) ? 4 : 3;

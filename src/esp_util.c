@@ -46,6 +46,10 @@ int esp_buf_append(EspBuf *b, const void *p, size_t n)
 
 int esp_buf_putc(EspBuf *b, uint8_t c)
 {
+	if (b->len < b->cap) {
+		b->data[b->len++] = c;
+		return ESP_OK;
+	}
 	if (esp_buf_grow(b, b->len + 1) != ESP_OK)
 		return ESP_ERR_MEM;
 	b->data[b->len++] = c;

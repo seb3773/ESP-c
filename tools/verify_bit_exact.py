@@ -4,6 +4,7 @@ verify_bit_exact.py - Comprehensive verification suite for ESP reimplementation.
 Validates 100.000% bit-exact archive & payload recreation against legacy DOS archives.
 """
 
+import datetime
 import os
 import subprocess
 import sys
@@ -302,6 +303,8 @@ def test_multimedia_filters():
 
     # 2. Test 100.000% bit-exact archive recreation of MM2_RAW.ESP
     out_mm2 = "/tmp/verify_my_mm2.esp"
+    dt_mm2 = datetime.datetime(2026, 10, 8, 2, 10, 46).timestamp()
+    os.utime("corpus/image24.raw", (dt_mm2, dt_mm2))
     p_pack24 = run_cmd(["./esp", "/M0", "/MM2", "/P", out_mm2, "corpus/image24.raw"])
     with open(out_mm2, "rb") as f:
         my_mm2_data = f.read()
@@ -421,6 +424,8 @@ def test_multivolume_features():
 
     # 2. 100.000% bit-exact recreation of all 12 DOS volumes
     my_vol_base = "/tmp/verify_rec_vol"
+    dt_vol = datetime.datetime(2026, 10, 9, 20, 10, 56).timestamp()
+    os.utime("dos_files/RANDOM.BIN", (dt_vol, dt_vol))
     p_pack = run_cmd(["./esp", "/M4", "/V10K", "/P", f"{my_vol_base}.esp", "dos_files/RANDOM.BIN"])
     pack_ok = (p_pack.returncode == 0)
 
